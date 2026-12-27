@@ -1,0 +1,23 @@
+# 本地运行日志与 Edge App 独立配置缓存
+logs/
+*.log
+
+# 本机截屏与个人配置
+events/
+config.json
+alert.wav
+
+# 便携运行时与离线第三方依赖（体积较大，不纳入源码仓库）
+runtime/
+vendor/
+
+# Python 虚拟环境与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
