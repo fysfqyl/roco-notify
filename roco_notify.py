@@ -668,24 +668,24 @@ class Tuning:
     clear_frames: int = 2
     warmup_frames: int = 2
     showing_max_seconds: float = 8.5     # 防止静态偏差无限卡死在 SHOWING
-    retrigger_mad: float = 4.2           # SHOWING 期间新横幅无缝顶替旧横幅的阶跃阈值
+    retrigger_mad: float = 6.8           # SHOWING 期间新横幅无缝顶替旧横幅的阶跃阈值
 
 
 TUNINGS: dict[str, Tuning] = {
     "low": Tuning(
         mad_on=8.0, frac_on=0.16, color_threshold=22, alpha=0.10,
         mad_off=1.80, frac_off=0.040, calm_threshold=0.75, settle_timeout=2.0,
-        retrigger_mad=5.2,
+        retrigger_mad=7.8,
     ),
     "normal": Tuning(
         mad_on=6.0, frac_on=0.12, color_threshold=18, alpha=0.09,
         mad_off=1.50, frac_off=0.035, calm_threshold=0.85, settle_timeout=2.0,
-        retrigger_mad=4.2,
+        retrigger_mad=6.8,
     ),
     "high": Tuning(
         mad_on=4.60, frac_on=0.075, color_threshold=15, alpha=0.075,
         mad_off=1.20, frac_off=0.028, calm_threshold=1.05, settle_timeout=2.1,
-        retrigger_mad=3.4,
+        retrigger_mad=5.2,
     ),
 }
 
@@ -946,8 +946,8 @@ class NotificationDetector:
                     event = "VANISHING"
             else:
                 self.calm_count = 0
-                # 关键修复 A：检测 SHOWING 期间是否有一条新横幅无缝顶替了上一条横幅！
-                if self.showing_gray is not None:
+                # 关键修复 A：检测 SHOWING 期间是否有一条新横幅无缝顶替了上一条横幅（至少间隔 1.2 秒防抖）
+                if self.showing_gray is not None and (now - self.showing_start) >= 1.2:
                     mad_showing = self._mean_abs_diff(gray, self.showing_gray, n)
                     if mad_showing >= t.retrigger_mad and mad_prev < t.calm_threshold:
                         self.retrigger_calm += 1
@@ -1261,7 +1261,6 @@ def stop_sound() -> None:
 def write_bmp(path: Path, width: int, height: int, bgra: bytes) -> None:
     """将 GDI 的 32 位 BGRA 数据存成标准自底向上（正高度）BMP，兼容所有图片查看器与 GDI+。"""
     stride = width * 4
-    # 翻转为标准自底向上行序，提升 Windows 资源管理器缩略图与第三方库兼容性
     rows = [bgra[row_start : row_start + stride] for row_start in range(0, height * stride, stride)]
     bottom_up = b"".join(reversed(rows))
     file_header = b"BM" + struct.pack("<IHHI", 14 + 40 + len(bottom_up), 0, 0, 54)
@@ -1279,7 +1278,6 @@ def prune_saved_events(max_events: int) -> int:
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    # 每次事件最多包含 trigger + baseline 2 张图；按前缀时间戳分组统计
     groups: dict[str, list[Path]] = {}
     ordered_keys: list[str] = []
     for f in files:
@@ -1486,7 +1484,6 @@ class MonitorEngine:
             self._ocr_result_queue.put((task, text, cost))
 
     def _submit_ocr(self, task: _OcrTask) -> bool:
-        # 若队列已满，丢弃旧的未执行任务以保证最新帧优先识别
         while self._ocr_queue.qsize() >= 2:
             try:
                 dropped = self._ocr_queue.get_nowait()
@@ -1623,6 +1620,7 @@ class MonitorEngine:
         latest_gray: bytearray | None = None
         gate: dict | None = None
         last_rect_check = 0.0
+        last_move_log_at = 0.0
         last_debug_at = 0.0
         last_alert_at = -999.0
         logged_waiting_game = False
@@ -1651,7 +1649,6 @@ class MonitorEngine:
             while not self._stop_event.is_set():
                 now = time.monotonic()
 
-                # 实时同步灵敏度与微调变更
                 if detector is not None:
                     detector.set_sensitivity(self.config.sensitivity)
 
@@ -1673,14 +1670,12 @@ class MonitorEngine:
                     next_sample = time.monotonic()
                     continue
 
-                # 1. 检查游戏窗口是否存在以及是否在前台
                 if self.no_focus_check:
                     focused = True
                     fg_hwnd = game.hwnd if game else 0
                 else:
                     focused, fg_hwnd = game_is_foreground()
 
-                # 当刚从后台切回前台、强制刷新 ROI 或每 0.25 秒定时检查窗口尺寸变化时，立即更新游戏窗口几何信息
                 just_resumed = focused and not session_active
                 if just_resumed or force_roi or now >= last_rect_check:
                     last_rect_check = now + (0.25 if focused else 0.8)
@@ -1717,16 +1712,18 @@ class MonitorEngine:
                         if new_roi != roi or cap is None:
                             cw, ch = current.client_size
                             rw, rh = new_roi[2] - new_roi[0], new_roi[3] - new_roi[1]
-                            msg = (
-                                f"已自动适配游戏画面分辨率 {cw}×{ch} -> 检测区 ({new_roi[0]}, {new_roi[1]}) {rw}×{rh}"
-                                if size_changed or roi is None
-                                else f"检测到游戏窗口移动，已同步跟随到新坐标：({new_roi[0]}, {new_roi[1]}) {rw}×{rh}"
-                            )
+                            if size_changed or roi is None:
+                                msg = f"已自动适配游戏画面分辨率 {cw}×{ch} -> 检测区 ({new_roi[0]}, {new_roi[1]}) {rw}×{rh}"
+                                last_move_log_at = now
+                            elif now - last_move_log_at >= 1.5:
+                                msg = f"检测到游戏窗口移动，已同步跟随到新坐标：({new_roi[0]}, {new_roi[1]}) {rw}×{rh}"
+                                last_move_log_at = now
+                            else:
+                                msg = ""
                             if not rebuild_pipeline(new_roi, msg):
                                 time.sleep(0.2)
                                 continue
                             if session_active:
-                                # 在前台被拖动或改了分辨率：重新触发一次切回稳定与首帧原图巡检
                                 session_id += 1
                                 resume_delay_frames = 1
                                 resume_scan_pending = True
@@ -1736,7 +1733,6 @@ class MonitorEngine:
                             self._status.client_size = current.client_size
                             self._status.roi = new_roi
 
-                # 2. 如果游戏不在前台：保持暂停待命
                 if not focused:
                     if session_active:
                         session_active = False
@@ -1746,7 +1742,6 @@ class MonitorEngine:
                         baseline_raw = None
                         gate = None
                         self.log("[暂停] 游戏已切到后台，自动暂停监测；切回游戏后将自动恢复。")
-                    # 清空后台前遗留的旧 OCR 结果
                     while not self._ocr_result_queue.empty():
                         try:
                             self._ocr_result_queue.get_nowait()
@@ -1768,21 +1763,18 @@ class MonitorEngine:
                     time.sleep(0.05)
                     continue
 
-                # 3. 刚切回游戏前台：开启新监测会话并安排切回首帧原图巡检！
                 if not session_active:
                     session_active = True
                     session_id += 1
                     detector.reset()
                     baseline_raw = None
                     gate = None
-                    # 跳过第 1 帧（约 80ms）避开系统窗口切换过渡残影，随后立即跑一次原图直读巡检
                     resume_delay_frames = 1
                     resume_scan_pending = True
                     next_sample = time.monotonic()
                     cw, ch = game.client_size if game else (cap.w, cap.h)
                     self.log(f"[监测中] 游戏已回到前台（画面 {cw}×{ch}），正在建立基线并检查当前顶部画面……")
 
-                # 4. 处理异步 OCR 返回的识别结果（绝不阻塞采样帧率）
                 while not self._ocr_result_queue.empty():
                     try:
                         done_task, text, cost = self._ocr_result_queue.get_nowait()
@@ -1801,13 +1793,11 @@ class MonitorEngine:
                         if self.debug:
                             self.log(f"[调试][切回巡检] 耗时 {cost:.2f}s，结果：“{text or '（无文字）'}”")
                         if matched:
-                            # 切回瞬间屏幕上正好已有警告横幅！立即响铃并把基线标记为受污染，等待消退后再建干净基线
                             detector.mark_contaminated_baseline(bytearray(done_task.gray), time.perf_counter())
                             gate = {"id": done_task.banner_id, "state": "accepted", "attempts": 1, "next_at": 0.0, "last_text": text}
                             last_alert_at = self._trigger_alert(matched, text, 1, done_task, last_alert_at)
                         continue
 
-                    # 常规横幅多轮识别结果
                     if gate is None or gate.get("id") != done_task.banner_id or gate.get("state") != "checking":
                         continue
 
@@ -1830,7 +1820,6 @@ class MonitorEngine:
                     else:
                         gate["next_at"] = time.monotonic() + 0.05
 
-                # 5. 按 12 FPS 节拍抓取屏幕检测区域
                 now = time.monotonic()
                 if now < next_sample:
                     time.sleep(min(0.015, next_sample - now))
@@ -1856,7 +1845,6 @@ class MonitorEngine:
                 if baseline_raw is None and detector.phase == "CLEAR":
                     baseline_raw = bytes(raw)
 
-                # 切回游戏后的第一帧有效画面：立即异步提交一次原图直读巡检！
                 if resume_scan_pending:
                     resume_scan_pending = False
                     banner_id += 1
@@ -1879,7 +1867,6 @@ class MonitorEngine:
                 reading = detector.feed(rgb_ba, gray_ba, time.perf_counter())
 
                 if reading.phase == "CLEAR" and reading.mad_anchor < 2.0:
-                    # 保持一份干净安静的近期截图用于对比存档
                     baseline_raw = bytes(raw)
 
                 if reading.event == "ALERT":
@@ -1911,7 +1898,6 @@ class MonitorEngine:
                 elif reading.event in ("REJECTED", "REJECTED_TIMEOUT") and self.debug:
                     self.log(f"[过滤] 判定为镜头或大面积背景运动（{reading.event}）。")
 
-                # 6. 若当前横幅仍在显示且需要下一轮 OCR 识别，异步派发任务
                 if (
                     gate is not None
                     and gate.get("state") == "checking"
@@ -1941,7 +1927,6 @@ class MonitorEngine:
                         gate["attempts"] += 1
                         gate["in_flight"] = True
 
-                # 7. 更新实时运行状态与画面预览供 UI 渲染
                 now_mono = time.monotonic()
                 with self._lock:
                     flashing = now_mono < self._status.alert_flash_until
@@ -2062,7 +2047,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.cli or args.duration > 0 or args.roi:
         return run_cli(args, config)
 
-    # 默认优先启动全新 Fluent 2 / Soft UI 现代桌面应用界面；若环境不支持自动降级到原生 Tk 界面
     try:
         from roco_web_ui import launch_web_ui
 
