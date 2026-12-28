@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import io
 import json
 import os
@@ -1839,17 +1841,34 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  let isPolling = false;
   async function pollState() {
-    if (isShuttingDown) return;
+    if (isShuttingDown || isPolling) return;
+    isPolling = true;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
     try {
-      const resp = await fetch('/api/state', { cache: 'no-store' });
+      const resp = await fetch('/api/state', { cache: 'no-store', signal: ctrl.signal });
       if (!resp.ok) return;
       const data = await resp.json();
       updateUI(data);
     } catch (_e) {
-      // 后端已退出时忽略网络错误
+      // 超时或后端已退出时静默跳过，下个周期自动恢复
+    } finally {
+      clearTimeout(timer);
+      isPolling = false;
     }
   }
+
+  // 切回主窗口或从后台恢复可见时立即刷新一次状态与画面
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !isShuttingDown) {
+      pollState();
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (!isShuttingDown) pollState();
+  });
 
   // 窗口关闭时立即通知后端干净退出
   window.addEventListener('pagehide', () => {
@@ -1944,7 +1963,6 @@ class WebAppController:
                 "roi_w": x2 - x1,
                 "roi_h": y2 - y1,
             }
-        # 未检测到游戏窗口时，使用 1920×1080 标准基准供用户预览和编辑像素
         ref_w, ref_h = 1920, 1080
         x1, y1, x2, y2 = compute_roi((0, 0, ref_w, ref_h), self.config.roi_adjust())
         return {
@@ -2281,7 +2299,7 @@ class WebAppController:
 def _make_handler(controller: WebAppController):
     class RocoRequestHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
-            return  # 静默 HTTP 访问日志
+            return
 
         def _send_bytes(self, data: bytes, content_type: str, status: int = 200) -> None:
             self.send_response(status)
@@ -2355,6 +2373,44 @@ def _make_handler(controller: WebAppController):
     return RocoRequestHandler
 
 
+def _app_window_exists(title_keyword: str = "洛克王国：世界 · 顶部警告提醒助手") -> bool:
+    """检查独立桌面主窗口是否依然存在（无论最小化或被全屏游戏遮挡，只要未关闭即返回 True）。"""
+    if os.name != "nt":
+        return True
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        found = False
+        proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd: int, _lparam: int) -> bool:
+            nonlocal found
+            try:
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                length = u32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                u32.GetWindowTextW(hwnd, buf, len(buf))
+                if title_keyword in buf.value:
+                    found = True
+                    return False
+            except Exception:
+                pass
+            return True
+
+        u32.EnumWindows(proc_type(cb), 0)
+        return found
+    except Exception:
+        return True
+
+
 def launch_web_ui(
     config: AppConfig | None = None,
     debug: bool = False,
@@ -2379,7 +2435,7 @@ def launch_web_ui(
     controller.overlay_host = overlay_host
     controller.engine.start()
 
-    # 以独立 App Profile 拉起无地址栏桌面应用窗口
+    # 以独立 App Profile 拉起无地址栏桌面应用窗口，并禁用后台遮挡/最小化节流，彻底防止切屏冻结
     profile_dir = LOG_DIR / ".app_profile"
     profile_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -2390,25 +2446,47 @@ def launch_web_ui(
         "--disable-extensions",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion",
     ]
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     browser_proc = subprocess.Popen(cmd, creationflags=creation_flags)
 
-    # 生命周期守护线程：窗口关闭或心跳失联超过 5.5 秒自动干净收尾
+    # 生命周期守护线程：不再因 JS 心跳被浏览器节流而误杀后端！
+    # 仅在以下情况才触发退出：
+    #   1) 用户关闭窗口触发前端 /api/shutdown 信标（0.1 秒秒退）；
+    #   2) 浏览器窗口已彻底消失（连续多次检测既无独立主进程也无对应主窗口，且无近期心跳）。
     def watchdog() -> None:
         started_at = time.monotonic()
+        seen_window = False
+        missing_streak = 0
         while not controller._shutdown_requested.is_set():
-            time.sleep(0.5)
+            time.sleep(0.8)
             now = time.monotonic()
+            win_alive = _app_window_exists()
+            if win_alive:
+                seen_window = True
+                missing_streak = 0
+                continue
+
+            proc_alive = browser_proc.poll() is None
             with controller._lock:
                 connected = controller._client_connected
                 hb_age = now - controller._last_heartbeat
-            if connected and hb_age >= 5.5:
+
+            if (seen_window or connected) and not win_alive and not proc_alive and hb_age >= 2.5:
+                missing_streak += 1
+                if missing_streak >= 3:
+                    controller.logger("[系统] 检测到主控制面板窗口已关闭，正在干净退出后台监测。")
+                    controller.request_shutdown()
+                    break
+            elif not seen_window and not connected and not proc_alive and (now - started_at) >= 25.0:
                 controller.request_shutdown()
                 break
-            if not connected and (now - started_at) >= 20.0 and browser_proc.poll() is not None:
-                controller.request_shutdown()
-                break
+            else:
+                missing_streak = 0
 
     threading.Thread(target=watchdog, name="RocoAppWatchdog", daemon=True).start()
 
